@@ -1,0 +1,11 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Camera captures (large, and photos of the room/hands)
+snapshots/
+calib_images/
+
+# Runtime state
+cube_state.json
