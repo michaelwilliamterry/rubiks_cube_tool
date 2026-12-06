@@ -9,3 +9,6 @@ calib_images/
 
 # Runtime state
 cube_state.json
+
+# Mockups are rendered over a room snapshot; regenerate with design_mockups/render_mockups.py
+design_mockups/*.png

@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from . import cube
-from .faces import CUBE_MM, UNRESOLVED, project, sticker_center_mm
+from .faces import CUBE_MM, MODEL_CORNERS, PITCH_MM, UNRESOLVED, project, sticker_center_mm
 
 EDGE_MATCH = 0.3      # shared side: mean endpoint distance / side length below this
 
@@ -163,6 +163,10 @@ class RotationMemory:
 
     def __init__(self, max_age=1.5, max_shift=0.35, margin=0.3):
         self.seen = {}               # letter -> (canonical corners (4, 2), time)
+        # letter -> (face homography, rotation, time last really seen). While a face is out of
+        # view its homography is moved along with the faces that are in view (dead reckoning).
+        self.grid = {}
+        self.anchored = False        # this frame's cube motion was measured from visible faces
         self.max_age, self.max_shift, self.margin = max_age, max_shift, margin
 
     def apply(self, oriented, now):
@@ -183,13 +187,119 @@ class RotationMemory:
             best, second = dists[order[0]], dists[order[1]]
             if best < self.max_shift * size and second - best > self.margin * size:
                 o.rot = int(order[0])
+        self._track_hidden(oriented, now)
         for o in oriented:
             if o.letter is not None and o.rot is not None:
                 self.seen[o.letter] = (canonical_corners(o), now)
+                self.grid[o.letter] = (o.face.H, o.rot, now)
         return oriented
+
+    def name_unnamed(self, oriented, now, fits, max_age=1.5):
+        """Name faces whose center wasn't recognised (a thumb over it) by where faces were
+        last seen: a face out of view whose remembered grid (moved with the cube, see
+        _track_hidden) lines up with this face's outline under one rotation, clearly better
+        than any other face or rotation. fits(o, letter, rot) must also accept the colors,
+        which catches a different face swung into the same place. Geometry picks the
+        placement, so the colors aren't used to choose it (no circular confirmation)."""
+        in_view = {o.letter for o in oriented if o.letter is not None}
+        for o in oriented:
+            if o.letter is not None or not o.face.resolved or o.face.H is None:
+                continue
+            h = CUBE_MM / 2
+            obs = project(o.face.H, [[-h, -h], [h, -h], [h, h], [-h, h]])
+            size = np.linalg.norm(obs[0] - obs[2])
+            cands = []
+            for letter, (H, rot, t) in self.grid.items():
+                if letter in in_view or H is None or now - t > max_age:
+                    continue
+                prev = project(H, [[-h, -h], [h, -h], [h, h], [-h, h]])
+                prev = np.array([prev[(k + rot) % 4] for k in range(4)])     # canonical order
+                for r in range(4):
+                    cur = np.array([obs[(k + r) % 4] for k in range(4)])
+                    cands.append((np.linalg.norm(cur - prev, axis=1).mean() / size, letter, r))
+            if not cands:
+                continue
+            cands.sort()
+            best = cands[0]
+            second = cands[1][0] if len(cands) > 1 else np.inf
+            if best[0] < self.max_shift and second - best[0] > self.margin and fits(o, best[1], best[2]):
+                o.letter, o.rot = best[1], best[2]
+                in_view.add(best[1])
+        return oriented
+
+    def _track_hidden(self, oriented, now, max_gap=0.15, max_spread=0.25):
+        """Measure how the cube moved since the last frame from faces visible in both, and
+        move the remembered grids of faces that are out of view by the same amount. If no
+        visible face anchors the motion, or the faces disagree (the cube is rotating rather
+        than sliding), hidden grids can't be trusted this frame."""
+        shifts, pitch = [], None
+        for o in oriented:
+            if o.letter is None or o.rot is None:
+                continue
+            prev = self.seen.get(o.letter)
+            if prev is None or now - prev[1] > max_gap:
+                continue
+            d = canonical_corners(o) - prev[0]                  # (4, 2) corner displacements
+            shifts.append(d)
+            pitch = np.linalg.norm(project(o.face.H, [[0, 0]])[0] - project(o.face.H, [[PITCH_MM, 0]])[0])
+        self.anchored = False
+        if not shifts:
+            return
+        all_d = np.vstack(shifts)
+        move = np.median(all_d, axis=0)
+        if np.max(np.linalg.norm(all_d - move, axis=1)) > max_spread * pitch:
+            return                                              # rotating, not sliding
+        self.anchored = True
+        T = np.array([[1, 0, move[0]], [0, 1, move[1]], [0, 0, 1]], np.float64)
+        visible = {o.letter for o in oriented if o.letter is not None}
+        for letter, (H, rot, t) in list(self.grid.items()):
+            if letter not in visible and H is not None:
+                self.grid[letter] = (T @ H, rot, t)
+
+    def stray_observations(self, stray, oriented, now, max_age=0.2, tol=0.3):
+        """Place loose stickers (not part of any face this frame) on the grid of a face that
+        was oriented within max_age seconds but is missing this frame -- e.g. a hand covers
+        part of it, so its remaining stickers no longer form a face. Its remembered grid has
+        been moved along with the visible faces (see _track_hidden); only when that motion
+        was measured this frame, a sticker within tol (in sticker pitches) of a cell, about
+        the size of a sticker there, is taken as that cell, and a face needs at least two such
+        stickers. Returns (facelet, color, confidence) observations; the tracker uses them
+        only to confirm the expected move."""
+        if not self.anchored:
+            return []                 # can't tell where hidden faces are now
+        visible = {o.letter for o in oriented if o.letter is not None}
+        squares = [st for st in stray if not st.round and st.color is not None]
+        if not squares:
+            return []
+        centers = np.array([st.center for st in squares], np.float64).reshape(-1, 1, 2)
+        obs, used = [], set()
+        for letter, (H, rot, t) in self.grid.items():
+            if letter in visible or now - t > max_age or H is None:
+                continue
+            g = cv2.perspectiveTransform(centers, np.linalg.inv(H)).reshape(-1, 2) / PITCH_MM + 1
+            face_obs, face_used = [], []
+            for n, st in enumerate(squares):
+                if n in used or not np.all(np.isfinite(g[n])):
+                    continue
+                col, row = np.round(g[n]).astype(int)
+                if not (0 <= row <= 2 and 0 <= col <= 2) or (row, col) == (1, 1):
+                    continue
+                if np.max(np.abs(g[n] - (col, row))) > tol:
+                    continue
+                cell = project(H, MODEL_CORNERS + sticker_center_mm(row, col)).astype(np.float32)
+                ratio = st.area / max(cv2.contourArea(cell), 1.0)
+                if not 0.4 < ratio < 2.5:
+                    continue
+                face_used.append(n)
+                face_obs.append((cube.facelet(letter, *to_canonical(row, col, rot)), st.color, st.confidence))
+            if len(face_obs) >= 2:            # one lone match could be a coincidence
+                used.update(face_used)
+                obs.extend(face_obs)
+        return obs
 
     def clear(self):
         self.seen.clear()
+        self.grid.clear()
 
 
 def lone_groups(oriented):

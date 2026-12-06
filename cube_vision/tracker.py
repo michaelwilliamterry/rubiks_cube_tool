@@ -22,10 +22,14 @@ snowball):
     commit, which fixes a misdetected move. undo() reverts manually.
 
 Expected move (while guiding a solve): the move the user was just told to make is tested on
-its own first. One candidate is ~18x less likely than "any of 18" to fit by chance, so it may
-excuse one misread even on a single face and needs only EXPECTED_FRAMES votes. Anything else
-goes through the strict path above; if the expected move was confirmed wrongly, the next
-views contradict it and repair replaces it.
+its own first, before the minimum-evidence gate. One candidate is ~18x less likely than "any
+of 18" to fit by chance, so partial views are enough: >= EXPECTED_MIN_OBS stickers, at least
+EXPECTED_SUPPORT more of them agreeing with the moved state than with the current one (i.e.
+changed stickers seen in their new colors), no contradiction (one misread excused from 8
+stickers up), and EXPECTED_FRAMES votes. If only rotation-unknown faces are in view, it needs
+one more supporting sticker and an exact fit. Extra observations (stray stickers placed with a
+face's last known position) count here only. Anything else goes through the strict path; if
+the expected move was confirmed wrongly, later views contradict it and repair replaces it.
 """
 
 import json
@@ -45,6 +49,8 @@ MIN_OBS = 6            # one face (8 non-center stickers) is enough to detect a 
 MIN_CONF = 0.25        # ignore observations the classifier is unsure about
 STABLE_FRAMES = 3      # votes a turn needs before it is committed
 EXPECTED_FRAMES = 2    # ...when it is the move the user was told to make
+EXPECTED_MIN_OBS = 3   # stickers needed to confirm the expected move
+EXPECTED_SUPPORT = 2   # changed stickers that must show their new colors
 VOTE_TTL = 90          # frames a vote survives without new support (~6 s)
 MAX_HYPOTHESES = 18
 
@@ -144,12 +150,17 @@ class Tracker:
         return found
 
     # ------------------------------------------------------------ update
-    def update(self, observations, lone=(), expected=None):
+    def update(self, observations, lone=(), expected=None, extra=()):
         """Feed one frame: oriented observations (facelet, color, confidence) plus lone
-        faces (letter, [(row, col, color, confidence)]), and optionally the move the user
-        is expected to make next. Returns a short status string."""
+        faces (letter, [(row, col, color, confidence)]), optionally the move the user is
+        expected to make next, and extra observations that may only confirm that move.
+        Returns a short status string."""
         self.frame += 1
         groups, n, n_known = self._prep(observations, lone)
+        if expected is not None:
+            result = self._check_expected(expected, observations, lone, extra)
+            if result:
+                return result
         if n < MIN_OBS:
             return "waiting"
         excuse = max(1, int(0.08 * n))                   # misreads tolerated for "nothing moved"
@@ -162,20 +173,6 @@ class Tracker:
         if cur == 0:
             return self._consistent(mm, excuse)
 
-        if expected is not None:
-            k = cube.MOVE_NAMES.index(expected)
-            E = np.stack([h[0][PERMS[k]] for h in self.hyps])
-            me = self._mismatches(E, groups)
-            j = int(np.argmin(me))
-            if me[j] <= (1 if n >= 8 else 0) and me[j] < cur:
-                key = E[j].tobytes()
-                v = self.votes.setdefault(key, [0, E[j], self.hyps[j][1] + [expected], False, self.frame])
-                v[0] += 1
-                v[4] = self.frame
-                if v[0] >= EXPECTED_FRAMES:
-                    self.unexplained = 0
-                    return self._commit([v])
-                return "settling"
 
         found = self._candidates(self.hyps, groups, cur, tol)
         repaired = False
@@ -199,6 +196,41 @@ class Tracker:
         if top < STABLE_FRAMES:
             return "settling"
         return self._commit([v for v in self.votes.values() if v[0] == top])
+
+    def _check_expected(self, expected, observations, lone, extra):
+        """Partial-evidence test of the one move the user was told to make. Returns a status
+        ("moved" or "settling") if this frame supports it, else None."""
+        groups, n, n_known = self._prep(list(observations) + list(extra), lone)
+        if n < EXPECTED_MIN_OBS:
+            return None
+        # Small views are below the main path's evidence gate, so drop votes this view
+        # contradicts here (a different move can match the planned one on a few stickers).
+        self._prune_votes(groups, 1 if n >= 8 else 0)
+        k = cube.MOVE_NAMES.index(expected)
+        H = np.stack([h[0] for h in self.hyps])
+        E = H[:, PERMS[k]]
+        before = self._mismatches(H, groups)
+        after = self._mismatches(E, groups)
+        support = before - after                       # changed stickers seen in new colors
+        allow = 1 if n >= 8 else 0
+        # Fuller views (>= MIN_OBS) behave as before: one changed sticker in its new color is
+        # enough (a turn can change just one visible color when the others happen to match).
+        # Partial views need EXPECTED_SUPPORT, plus one when no face's rotation is known.
+        need = (1 if n >= MIN_OBS else EXPECTED_SUPPORT) + (1 if n_known == 0 else 0)
+        if n_known == 0:
+            allow = 0
+        ok = (after <= allow) & (support >= need)
+        if not ok.any():
+            return None
+        j = int(np.argmax(np.where(ok, support, -1)))
+        key = E[j].tobytes()
+        v = self.votes.setdefault(key, [0, E[j], self.hyps[j][1] + [expected], False, self.frame])
+        v[0] += 1
+        v[4] = self.frame
+        if v[0] >= EXPECTED_FRAMES:
+            self.unexplained = 0
+            return self._commit([v])
+        return "settling"
 
     def _prune_votes(self, groups, excuse):
         """Drop candidates this frame contradicts, and stale ones; keep the rest."""

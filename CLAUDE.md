@@ -143,9 +143,85 @@ and greys out the ones not yet seen, so it's obvious which face to show next.
    tracker and tested on its own first (1 candidate, so 1 misread is excused even on one face
    and 2 votes confirm it). Guided-solve sim with 20 % wrong moves: confirm in median 2 frames
    (was 4), 0 wrong commits, 0 false confirmations with no move made. A confirmed planned move
-   flashes a green check over the cube; the next move is always drawn thin on the cube net.
-5. **Claude API assist** — send ambiguous sticker crops / low-confidence colors to the Claude API,
-   and use it to diagnose and recover from wrong moves.
+   flashes the top capsule green; the next move is always drawn thin on the cube net.
+   **Partial views confirm the planned move** (`Tracker._check_expected`, runs before the
+   6-sticker gate): >= 3 stickers; with < 6, at least 2 changed stickers must show their new
+   colors (one more if only rotation-unknown faces are visible); no contradiction (1 misread
+   excused from 8 stickers); 2 votes; small views also prune votes they contradict. Loose
+   stickers (not grouped into a face this frame) are placed on the grid of a face seen
+   < 0.2 s ago (`RotationMemory.stray_observations`), whose grid is moved with the cube's
+   motion measured from faces visible in both frames; with no such anchor, or faces that
+   disagree (cube rotating), nothing is placed, and a face needs >= 2 placed stickers. These
+   only feed the expected-move check. Tests: loose-sticker placement 492/492 correct for
+   slides up to 2 sticker pitches with anchors, 0 placed without; partial-view sim: 6+
+   stickers confirm in ~3 frames, 4 in ~5, 3 in ~7; 0 false confirmations with no move
+   made; 2 wrong confirmations in ~640 different-move cases (the other move matched on every
+   visible sticker; repair fixes it); guided-solve sim 120/120 solved, 0 wrong, median 2
+   frames (unchanged).
+   **Arrows show sooner** (`live.arrow_faces`, display only): the curved arrow needs no
+   rotation, so it shows on a lone face at once; a lone neighbouring face is rotated by
+   matching the known state or the state after the planned move (`rot_from_states`, min
+   score 3, lead 3: sim 4000 lone views, 73 % oriented, 0 wrong); a face that drops out keeps
+   its arrows on its dead-reckoned grid for 0.25 s (0.1 s if the motion isn't anchored).
+   A face whose center wasn't recognised (thumb over it, so no round center and no name) is
+   named the same way (`name_from_states`: letters x rotations, lead 3; limited to the color
+   of any sticker in its center cell, never a face in view or opposite one). Sim, 5 % misreads:
+   0 wrong in 18000 views; named 57-80 % with a center color, 23-80 % without (3-8 stickers).
+   **Covered centers also confirm moves** (common grip: right thumb over the center and the
+   bottom-right stickers while turning the top): `RotationMemory.name_unnamed` names a face
+   with no recognised center by where a face out of view was last seen (its dead-reckoned
+   grid, all 4 rotations, same shift/margin as rotation memory), and `live.colors_fit` must
+   accept its colors against the state or the state after the planned move (1 misread from
+   6). Geometry picks the placement, so the colors don't confirm themselves. These faces
+   then feed the tracker like any oriented face. Sim (6 of 8 stickers, 5 % misreads): 297/300
+   planned moves confirmed, median 2 frames, 0 false with no move; a different face swung
+   into the spot was misnamed in 5/4800 frames, 0 false moves.
+5. ~~Claude API assist~~ — dropped (user decision): network calls would slow the tutor down.
+
+## Interface (user-chosen from design_mockups/, 2026-12-05)
+
+- `cube_vision/ui.py`; Pillow renders anti-aliased Segoe UI text into cached RGBA sprites,
+  re-rendered only when content changes. Frosted panels blur a small copy.
+- **Drawn at the screen's real resolution**: the laptop screen is 2880×1800 at 200 %, so a
+  1280×720 window was bitmap-stretched 2× by Windows and looked blurry. `live.display_scale`
+  makes the process DPI-aware and returns the DPI scale (capped to fit the screen); the
+  sticker debug marks are drawn on the camera frame, which is then resized by `ui.SCALE`,
+  and everything else is drawn on top at full resolution (sizes in points, `ui.P`).
+  Blending uses `cv2.blendLinear` on uint8 (float NumPy blending was 33 ms at 2×); all
+  drawing incl. the resize ~15 ms/frame at 2×.
+- **Move path** (user idea, "like Chutes and Ladders") at the very top: every move of the
+  plan as a token on a track — done ones dimmed, the current one filled in its face's color
+  and enlarged (no extra ring around it: user), the ones to come outlined in their face's color; the walked part of the track
+  is bright. Window of 26 tokens around the current one for long plans. The capsule sits
+  under it while a plan exists.
+- Top-center frosted capsule (from mockup 1): "Turn the white face" / "half turn · U2" /
+  "1 of 6", icon mirrored for counter-clockwise; also scan progress (ring), "Solved", "Show
+  the … face", "Lost track". It must not flicker (user): the move instruction is fixed per
+  move (no "show the face" variant), and `live.SteadyCapsule` lets any other wording change
+  only after it has lasted 0.5 s; a new planned move replaces it at once.
+- Arrows (on the cube and on the net) in the **turning face's color** (Apple system colors),
+  dark rim; one "2" in the middle of the curved arrow for half turns.
+- Floating cube net bottom right (from mockup 2): no panel, soft shadow, rounded cells,
+  small gap between faces (`NET_FACE_GAP` = 1.5 × cell gap).
+- Sticker detections (outlines, corner dots, row/col labels) stay drawn on the cube (user
+  asked to keep them). `d` cycles details: off -> stats (fps, ms, stickers, faces, placed,
+  stray) -> + thresholds and keys.
+- Messages are small toasts at the bottom. A confirmed planned move flashes the whole top capsule
+  green (fading over 0.6 s) while it already shows the next move; nothing is drawn on the cube
+  for it (user decision: the on-cube check was distracting and unreliable).
+
+## Performance (Intel Core Ultra 7 258V, 8 cores; Arc 140V GPU via OpenCL)
+
+- RAM is irrelevant (~220 MB used). Per-frame time is single-threaded Python overhead plus a
+  few image filters; extra OpenCV threads barely help.
+- `stickers.bright_mask` runs on the GPU when OpenCL is available (`USE_GPU`), identical
+  output to the CPU path (checked pixel-for-pixel on 49 snapshots), ~30 ms -> ~2.5 ms.
+- `faces.link_stickers` is vectorized over all sticker pairs; face growth filters candidates
+  with one batched projection; side bulges are cached per sticker.
+- Detection + grouping: 55 ms -> ~20 ms per frame on average (~34 ms for 3-face frames),
+  identical results on all 49 snapshots. Least-squares homographies instead of RANSAC would
+  save ~2 ms but change grouping on 4 snapshots (fewer stickers on a steep face), so RANSAC
+  stays.
 
 Possible later: if sticker detection is unreliable (fingers, glare, clutter), train a small
 keypoint model on frames auto-labelled by the classical pipeline.

@@ -1,23 +1,23 @@
-"""Live cube tutor (roadmap step 2): perception, scanning, and move tracking.
+"""Live cube tutor: perception, scanning, move tracking and guided solving.
 
-Shows the C922 feed with every detected sticker outlined in its detected color (round
-centers as ellipses, corner points in pink). Each face that can be named (center color) and
-oriented shows its color name on the center and every sticker's row/column in the standard
-net; amber labels = not named/oriented yet. The cube net sits in the bottom-right corner.
+Screen (design chosen from design_mockups/): a frosted capsule at the top center says what
+to do ("White face" / "half turn · U2" / "1 of 6"; scan progress; "Solved"), arrows in the
+turning face's color sit on the cube, and a floating cube net sits at the bottom right with
+the next move drawn thin on it. Sticker detections (outlines, corner dots, row/col labels)
+are drawn on the cube as before.
 
-Phase 1, scanning: every frame votes on the colors it sees and the net keeps them (solid =
-known, small inset = seen but not settled, hatched = never seen; faces in view outlined).
-The status line says which face to show next. When all 54 are known and the cube is legal,
-the app switches to phase 2 and saves the cube to cube_state.json.
+Phase 1, scanning: every frame votes on the colors it sees and the net keeps them (filled =
+known, small inset = seen but not settled, grey = never seen; faces in view outlined). When
+all 54 are known and the cube is legal, the app solves it and saves it to cube_state.json.
 
-Phase 2, tracking: turn the cube however you like. When what the camera sees stops matching
-the known cube, the app works out which turn(s) explain it (up to three between views) and
-updates the net. If several turns fit what is visible, it says which face to show. The state
-is saved after every detected move.
+Phase 2, guided solving: the next move is shown; when the tracker sees it made (it can
+confirm the planned move from part of a face) the top capsule flashes green and already shows the next move.
+Other moves are detected too and the plan adapts. The state is saved after every move.
 
 Keys
+  d       details: off -> stats -> stats + settings and keys
   x       start a new scan (forget everything)
-  l       load the last saved cube (cube_state.json) and go straight to tracking
+  l       load the last saved cube (cube_state.json) and go straight to solving
   z       undo the last detected move (if it got one wrong)
   n       work out a new solution from the current state
   m       toggle the detection mask view (white = could be a sticker)
@@ -35,19 +35,20 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 import preview
-from cube_vision import cube, net
-from cube_vision.faces import draw_faces, find_faces, project
-from cube_vision.orient import (RotationMemory, draw_oriented, lone_groups, observations,
-                                orient_by_state, orient_faces)
+from cube_vision import cube, ui
+from cube_vision.faces import PITCH_MM, draw_faces, find_faces, project
+from cube_vision.orient import (Oriented, RotationMemory, draw_oriented, lone_groups, observations,
+                                orient_by_state, orient_faces, to_canonical)
 from cube_vision.scan import ScanState, legality
 from cube_vision.stickers import DetectParams, detect_stickers, draw_stickers
 from cube_vision.tracker import Tracker
-from cube_vision.arrows import draw_check, draw_move, draw_move_on_net
+from cube_vision.arrows import draw_move
 from cube_vision.solver import Guide
 
 ROOT = Path(__file__).resolve().parent
@@ -122,44 +123,145 @@ def print_faces(faces):
     print(flush=True)
 
 
-def scan_status(sc, oriented):
-    """One-line instruction for the scanning phase."""
-    n = sc.known_count()
-    if sc.complete():
-        problems = legality(sc.colors())
-        if not problems:
-            return "SCAN COMPLETE - legal cube, ready for moves"
-        return f"SCAN COMPLETE but {problems[0]} - press x to rescan"
-    if any(o.letter and o.rot is None for o in oriented):
-        return f"SCANNING {n}/54 - tilt the cube so a second face shows"
-    return f"SCANNING {n}/54 - show the {sc.next_face()} face"
+def colors_fit(o, letter, rot, states):
+    """Do the face's stickers, placed as `letter` turned `rot`, match one of `states`
+    (one misread allowed from 6 stickers)?"""
+    pairs = [(cube.facelet(letter, *to_canonical(m.row, m.col, rot)), m.sticker.color)
+             for m in o.face.members if (m.row, m.col) != (1, 1)]
+    if len(pairs) < 3:
+        return False
+    allow = 1 if len(pairs) >= 6 else 0
+    return min(sum(st[i] != c for i, c in pairs) for st in states) <= allow
 
 
-def track_status(tr, in_view=()):
-    """One-line status for the tracking phase."""
-    n = len(tr.history)
+def name_from_states(o, states, letters, min_score=3, margin=3):
+    """(letter, rotation) of a face whose stickers best match any of `states`, trying each of
+    `letters` under all four rotations, or (None, None). Each hypothesis scores its best state
+    (+1 per matching sticker, -1 per mismatch); the winner needs a clear lead over every
+    other hypothesis, since a wrong one would put the arrows in the wrong place."""
+    members = [m for m in o.face.members if (m.row, m.col) != (1, 1)]
+    hyps, scores = [], []
+    for letter in letters:
+        for r in range(4):
+            cells = [cube.facelet(letter, *to_canonical(m.row, m.col, r)) for m in members]
+            hyps.append((letter, r))
+            scores.append(max(sum(1 if st[i] == m.sticker.color else -1
+                                  for i, m in zip(cells, members)) for st in states))
+    order = np.argsort(scores)[::-1]
+    if scores[order[0]] >= min_score and (len(order) == 1 or scores[order[0]] - scores[order[1]] >= margin):
+        return hyps[order[0]]
+    return None, None
+
+
+def center_color(o, stickers, tol=0.45):
+    """Color of a detected sticker sitting in the face's center cell (e.g. a center that a
+    finger half covers, so it wasn't recognised as round), or None."""
+    c = project(o.face.H, [[0.0, 0.0]])[0]
+    pitch = np.linalg.norm(project(o.face.H, [[PITCH_MM, 0.0]])[0] - c)
+    near = [st for st in stickers if st.color and np.linalg.norm(st.center - c) < tol * pitch]
+    return near[0].color if near else None
+
+
+def arrow_faces(oriented, memory, state, move, now, stickers=(), hold=0.25):
+    """Faces to draw the planned move on. Display only -- nothing here feeds the tracker.
+    A face with unknown rotation is rotated by matching its stickers to the known state, or
+    to the state after the planned move (it may already be made). A face whose center wasn't
+    recognised (a finger over it) is named the same way, limited to the color of whatever
+    sits in its center cell if anything does, and never a face already in view or opposite
+    one. A face that drops out for a frame or two keeps its arrows on its remembered grid,
+    moved with the cube."""
+    states = (state, cube.apply(state, move))
+    named = {o.letter for o in oriented if o.letter is not None}
+    out = []
+    for o in oriented:
+        if o.rot is None and o.face.resolved and o.face.H is not None:
+            if o.letter is not None:
+                o = Oriented(o.face, o.letter, name_from_states(o, states, [o.letter])[1])
+            else:
+                col = center_color(o, stickers)
+                letters = [cube.COLOR_FACE[col]] if col else list(cube.FACES)
+                letters = [L for L in letters if L not in named
+                           and not any(cube.OPPOSITE[L] == n for n in named)]
+                letter, rot = name_from_states(o, states, letters) if letters else (None, None)
+                o = Oriented(o.face, letter, rot)
+        out.append(o)
+    visible = {o.letter for o in out if o.letter is not None}
+    for letter, (H, rot, t) in memory.grid.items():
+        age = now - t
+        if letter in visible or H is None or age > hold or (age > 0.1 and not memory.anchored):
+            continue
+        out.append(Oriented(SimpleNamespace(H=H), letter, rot))
+    return out
+
+
+def turn_words(move):
+    return {"": "clockwise", "'": "counter-clockwise", "2": "half turn"}[move[1:]]
+
+
+def capsule_content(sc, tr, guide, drawn, oriented, in_view):
+    """What the top capsule says: dict(icon, title, subtitle, right, accent, progress)."""
+    white = ui.TEXT
+    if tr is None:                                            # scanning
+        n = sc.known_count()
+        prog = n / 54
+        if sc.complete():
+            problems = legality(sc.colors())
+            if problems:
+                return dict(icon="dot", title="Scan doesn't add up", subtitle=problems[0],
+                            right="x to rescan", accent=(255, 69, 58, 255))
+            return dict(icon="check", title="Scan complete", subtitle="Working out a solution")
+        if any(o.letter and o.rot is None for o in oriented):
+            sub_ = "Tilt the cube so a second face shows"
+        else:
+            sub_ = f"Show the {sc.next_face()} face"
+        return dict(icon="ring", title="Scanning", subtitle=sub_, right=f"{n} / 54",
+                    progress=prog, accent=white)
     if tr.ambiguous():
-        return f"TRACKING - {len(tr.hyps)} possible moves fit - show the {tr.face_to_show(in_view)} face"
+        return dict(icon="dot", title=f"Show the {tr.face_to_show(in_view)} face",
+                    subtitle="to tell which move was made", accent=(255, 214, 10, 255))
     if tr.unexplained > 45:
-        return "TRACKING - can't match what I see to the cube - press x to rescan"
-    last = f"   last: {tr.history[-1]} ({cube.describe(tr.history[-1])})" if n else ""
-    return f"TRACKING - {n} move{'s' if n != 1 else ''} so far{last}"
-
-
-def guide_status(tr, guide, drawn, in_view):
-    """Status line once the cube is known: the next move, or why there isn't one."""
-    if tr.ambiguous() or tr.unexplained > 45:
-        return track_status(tr, in_view)
+        return dict(icon="dot", title="Lost track of the cube", subtitle="Press x to scan again",
+                    accent=(255, 69, 58, 255))
     if guide.solving:
-        return "working out a solution..."
+        return dict(icon="ring", title="Working out a solution", progress=0.25, accent=white)
     if guide.done(tr.state):
-        return f"SOLVED!  ({len(tr.history)} moves tracked)"
+        n = len(tr.history)
+        return dict(icon="check", title="Solved", subtitle=f"{n} move{'s' if n != 1 else ''} tracked")
     m = guide.next_move
     if m is None:
-        return track_status(tr, in_view)
+        return dict(icon="dot", title="Tracking", subtitle="Press n for a new solution")
     color = cube.CENTER_COLOR[m[0]]
-    text = f"MOVE {guide.index + 1}/{len(guide.plan)}: {m} - {cube.describe(m)}"
-    return text if drawn else f"{text} - show the {color} face"
+    accent = ui.FACE_RGB[color] + (255,)
+    step = f"{guide.index + 1} of {len(guide.plan)}"
+    # One fixed instruction per move: it doesn't depend on what is in view this frame.
+    return dict(icon="turn_ccw" if m.endswith("'") else "turn",
+                title=f"Turn the {color} face", subtitle=f"{turn_words(m)}  ·  {m}",
+                right=step, accent=accent)
+
+
+class SteadyCapsule:
+    """Keeps the top capsule from flickering. A new planned move shows at once (that is the
+    instruction changing); any other change (e.g. a momentary "show the ... face" while the
+    tracker weighs two moves) must last `hold` seconds first. Live numbers (scan count,
+    progress ring) update freely while the wording stays the same."""
+
+    def __init__(self, hold=0.5):
+        self.hold, self.shown, self.cand, self.since = hold, None, None, 0.0
+
+    @staticmethod
+    def _key(c):
+        return (c.get("icon"), c.get("title"), c.get("subtitle"))
+
+    def update(self, content, now):
+        key = self._key(content)
+        if self.shown is None or key == self._key(self.shown) or (
+                content.get("icon") in ("turn", "turn_ccw") and content.get("right") != self.shown.get("right")):
+            self.shown, self.cand = content, None
+        elif self.cand != key:
+            self.cand, self.since = key, now
+        elif now - self.since >= self.hold:
+            self.shown, self.cand = content, None
+        return self.shown
 
 
 def tracker_net(tr):
@@ -192,6 +294,22 @@ def print_tracker(tr):
     print(flush=True)
 
 
+def display_scale(frame_size, margin=(0.97, 0.9)):
+    """Make the process DPI-aware (so Windows doesn't stretch the window's bitmap and blur
+    it) and return how much to scale the camera frame for display: the screen's DPI scale
+    (2 at 200 %), limited so the window still fits on the screen."""
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        u = ctypes.windll.user32
+        s = u.GetDpiForSystem() / 96
+        sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        s = min(s, margin[0] * sw / frame_size[0], margin[1] * sh / frame_size[1])
+        return max(1.0, round(s * 4) / 4)
+    except (AttributeError, OSError):
+        return 1.0
+
+
 def main():
     settings = preview.load_settings()
     params = load_params()
@@ -201,17 +319,22 @@ def main():
     print(f"Camera settings: {settings}\nDetection: {asdict(params)}", flush=True)
 
     window = "Cube tutor"
+    ui.set_scale(display_scale(frame_size=(1280, 720)))
+    print(f"Display scale {ui.SCALE:g}", flush=True)
     cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
     show_mask = False
     show_grid = False
+    details = 0                         # 0 off, 1 stats, 2 stats + settings + keys
+    stats, stats_t = [], 0.0            # details numbers, refreshed twice a second
     last_seq, frames, t_fps, fps, det_ms = -1, 0, time.time(), 0.0, 0.0
     flash, flash_until = "", 0.0
     stickers, frame = [], None
     sc, tr = ScanState(), None          # tr is set once the scan is complete (phase 2)
     memory = RotationMemory()           # carries face rotations across frames
     guide = Guide()                     # solution and progress through it
-    check_until = 0.0                   # show a check mark until then (planned move confirmed)
-    CHECK_SECONDS = 1.0
+    check_until = 0.0                   # capsule flashes green until then (planned move confirmed)
+    CHECK_SECONDS = 0.6
+    steady = SteadyCapsule()             # top instruction doesn't flicker
 
     def say(msg, seconds=2.5):
         nonlocal flash, flash_until
@@ -229,7 +352,13 @@ def main():
         stickers, mask = detect_stickers(frame, params)
         faces, unused = find_faces(stickers)
         now = time.time()
-        oriented = memory.apply(orient_faces(faces), now)
+        oriented = orient_faces(faces)
+        if tr is not None:                  # name faces whose center a thumb covers
+            states = [tr.state]
+            if guide.next_move and not guide.solving and not tr.ambiguous():
+                states.append(cube.apply(tr.state, guide.next_move))
+            memory.name_unnamed(oriented, now, lambda o, L, r: colors_fit(o, L, r, states))
+        oriented = memory.apply(oriented, now)
         if tr is None:
             oriented = memory.apply(orient_by_state(oriented, sc.color), now)
             sc.add(observations(oriented))
@@ -243,7 +372,10 @@ def main():
             # positions; a face whose rotation is unknown is tried under all four rotations
             # (never guessed from the state that may just have changed).
             expected = None if (guide.solving or tr.ambiguous()) else guide.next_move
-            result = tr.update(observations(oriented), lone=lone_groups(oriented), expected=expected)
+            # Loose stickers placed with a just-seen face's grid help confirm the planned move.
+            extra = memory.stray_observations(unused, oriented, now) if expected else []
+            result = tr.update(observations(oriented), lone=lone_groups(oriented),
+                               expected=expected, extra=extra)
             if result in ("moved", "repaired"):
                 moves = " ".join(tr.last_event)
                 desc = ", ".join(cube.describe(m) for m in tr.last_event)
@@ -266,44 +398,59 @@ def main():
             fps, frames, t_fps = frames / (time.time() - t_fps), 0, time.time()
 
         disp = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR) if show_mask else frame.copy()
-        draw_stickers(disp, stickers, labels=False)
+        draw_stickers(disp, stickers, labels=False)          # sticker detections (camera px)
         draw_faces(disp, faces, labels=False, grid=show_grid)
         draw_oriented(disp, oriented)
+        if ui.SCALE != 1:                                    # everything below: screen px
+            disp = cv2.resize(disp, None, fx=ui.SCALE, fy=ui.SCALE, interpolation=cv2.INTER_LINEAR)
         in_view = {o.letter for o in oriented if o.letter and o.rot is not None}
         drawn = False
-        if tr is not None and not tr.ambiguous() and guide.next_move:
-            drawn = draw_move(disp, oriented, guide.next_move)
+        guiding = tr is not None and not tr.ambiguous() and guide.next_move is not None
+        if guiding:
+            drawn = draw_move(disp, arrow_faces(oriented, memory, tr.state, guide.next_move, now,
+                                                  stickers),
+                              guide.next_move)
         if tr is None:
             known, pending = sc.net_state()
-            status = scan_status(sc, oriented)
         else:
             known, pending = tracker_net(tr)
-            status = guide_status(tr, guide, drawn, in_view)
-        net.draw_net(disp, known, pending, highlight=in_view,
-                     title="scanning" if tr is None else "tracked cube")
-        if tr is not None and not tr.ambiguous() and guide.next_move:
-            draw_move_on_net(disp, net.net_layout(disp.shape), guide.next_move)
-        if time.time() < check_until:
-            centers = [project(o.face.H, [[0, 0]])[0] for o in oriented if o.face.H is not None]
-            c = np.mean(centers, axis=0) if centers else (disp.shape[1] / 2, disp.shape[0] / 3)
-            draw_check(disp, c, 140, strength=min(1.0, 2 * (check_until - time.time()) / CHECK_SECONDS))
-        on_faces = sum(len(f.members) for f in faces)
-        preview.draw_text_panel(disp, [status], origin=(0, 0), scale=0.85, line_h=34)
-        preview.draw_text_panel(disp, [
-            f"{fps:4.1f} fps   vision {det_ms:4.1f} ms   {len(stickers)} stickers, "
-            f"{len(faces)} faces ({on_faces} placed, {len(unused)} stray)",
-            f"black < {params.dark_thresh} [t/T]   local {params.local_ratio:.2f} [r/R]   "
-            f"edge {params.edge_thresh:.0f} [e/E]",
-            "x=new scan  l=load saved  z=undo  n=re-solve  m=mask  g=grids  SPACE=print  s=save  q=quit",
-        ], origin=(0, 50), scale=0.55, line_h=22)
+        ui.draw_net(disp, known, pending, highlight=in_view)
+        if guiding:
+            ui.draw_net_move(disp, guide.next_move)
+        flash_green = max(0.0, (check_until - time.time()) / CHECK_SECONDS)   # fades out
+        shown = steady.update(capsule_content(sc, tr, guide, drawn, oriented, in_view), time.time())
+        path = tr is not None and not guide.solving and bool(guide.plan)
+        if path:
+            ui.move_path(disp, guide.plan, guide.index)
+        ui.capsule(disp, **shown, flash=flash_green, below_path=path)
+        if details:
+            if time.time() - stats_t > 0.5 or not stats:   # re-rendering text every frame costs
+                on_faces = sum(len(f.members) for f in faces)
+                stats = [f"{fps:4.1f} fps  ·  {det_ms:4.1f} ms",
+                         f"{len(stickers)} stickers  ·  {len(faces)} faces",
+                         f"{on_faces} placed  ·  {len(unused)} stray"]
+                stats_t = time.time()
+            extra = None
+            if details == 2:
+                extra = [f"black < {params.dark_thresh}   (t / T)",
+                         f"local {params.local_ratio:.2f}   (r / R)",
+                         f"edge {params.edge_thresh:.0f}   (e / E)",
+                         "x new scan   l load   z undo   n re-solve",
+                         "m mask   g grids   space print   s snapshot   q quit"]
+            ui.details(disp, stats, extra)
+        else:
+            ui.hint(disp, "d  details")
         if time.time() < flash_until:
-            preview.draw_text_panel(disp, [flash], origin=(0, disp.shape[0] - 50), scale=0.8, line_h=32)
+            left = flash_until - time.time()
+            ui.toast(disp, flash, opacity=min(1.0, left / 0.3))
         cv2.imshow(window, disp)
 
         key = cv2.waitKey(1) & 0xFF
         if key in (27, ord("q")) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
             break
-        if key == ord("m"):
+        if key == ord("d"):
+            details = (details + 1) % 3
+        elif key == ord("m"):
             show_mask = not show_mask
         elif key == ord("x"):
             sc, tr = ScanState(), None

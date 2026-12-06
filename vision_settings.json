@@ -1,0 +1,11 @@
+{
+  "dark_thresh": 30,
+  "local_ratio": 0.75,
+  "local_win": 15,
+  "edge_thresh": 45,
+  "min_area": 120,
+  "max_area_frac": 0.04,
+  "min_solidity": 0.85,
+  "max_aspect": 4.0,
+  "open_kernel": 3
+}
